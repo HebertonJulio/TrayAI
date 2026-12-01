@@ -1,0 +1,4 @@
+bin/
+obj/
+publish/
+gemini.local.json
