@@ -1,4 +1,3 @@
-```csharp
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -982,4 +981,4 @@ internal sealed class TrayApplicationContext : ApplicationContext
         );
     }
 }
-```
+
