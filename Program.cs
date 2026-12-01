@@ -1,3 +1,4 @@
+```csharp
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -7,6 +8,7 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -18,7 +20,6 @@ internal static class Program
     static void Main()
     {
         ApplicationConfiguration.Initialize();
-
         Application.Run(new TrayApplicationContext());
     }
 }
@@ -28,6 +29,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private const int WM_HOTKEY = 0x0312;
     private const uint MOD_ALT = 0x0001;
     private const uint MOD_CONTROL = 0x0002;
+    private const int MAX_TOOLTIP_LENGTH = 63;
 
     private readonly NotifyIcon tray;
     private readonly HotkeyWindow hotkeyWindow;
@@ -146,6 +148,119 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     // =========================================================
+    // ATUALIZAR TEXTO DO ÍCONE
+    // =========================================================
+
+    private void UpdateTrayTooltip(string text)
+    {
+        if (disposed)
+            return;
+
+        string normalized = Regex.Replace(
+            text ?? "",
+            @"\s+",
+            " "
+        ).Trim();
+
+        if (string.IsNullOrWhiteSpace(normalized))
+            normalized = "TrayAI";
+
+        // O Windows limita o texto do NotifyIcon a 63 caracteres.
+        if (normalized.Length > MAX_TOOLTIP_LENGTH)
+        {
+            normalized = normalized.Substring(
+                0,
+                MAX_TOOLTIP_LENGTH
+            ).TrimEnd();
+        }
+
+        try
+        {
+            tray.Text = normalized;
+        }
+        catch (Exception ex)
+        {
+            Log($"Não foi possível atualizar o texto do ícone: {ex.Message}");
+        }
+    }
+
+    // =========================================================
+    // FORMATAR RESPOSTAS PARA O ÍCONE
+    // =========================================================
+
+    private static string FormatTooltipAnswers(string response)
+    {
+        if (string.IsNullOrWhiteSpace(response))
+            return "Sem respostas";
+
+        /*
+         * Reconhece formatos como:
+         * 1/A
+         * 2/C
+         * 10/B
+         * (1/A)
+         * 1 / A
+         * 10 - C
+         *
+         * As alternativas aceitas são A, B, C, D e E.
+         */
+
+        MatchCollection matches = Regex.Matches(
+            response,
+            @"(?<!\d)(\d{1,2})\s*[/.-]\s*([A-E])\b",
+            RegexOptions.IgnoreCase
+        );
+
+        if (matches.Count == 0)
+            return "Sem respostas";
+
+        StringBuilder output = new();
+
+        foreach (Match match in matches)
+        {
+            string questionNumber = match.Groups[1].Value;
+            string alternative = match.Groups[2].Value.ToUpperInvariant();
+
+            string answer = $"{questionNumber}/{alternative}";
+
+            // Evita repetir a mesma resposta consecutivamente.
+            string current = output.ToString();
+
+            if (current.Length > 0)
+            {
+                string[] existingAnswers = current.Split(' ');
+
+                if (Array.Exists(
+                    existingAnswers,
+                    item => item == answer
+                ))
+                {
+                    continue;
+                }
+            }
+
+            int requiredLength = answer.Length;
+
+            if (output.Length > 0)
+                requiredLength++;
+
+            // Não adiciona uma resposta que ultrapasse o limite do ícone.
+            if (output.Length + requiredLength > MAX_TOOLTIP_LENGTH)
+                break;
+
+            if (output.Length > 0)
+                output.Append(' ');
+
+            output.Append(answer);
+        }
+
+        if (output.Length == 0)
+            return "Sem respostas";
+
+        return output.ToString();
+    }
+
+    // =========================================================
     // CTRL + ALT + 0: LIMPAR FILA
     // =========================================================
 
@@ -153,6 +268,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         screenshots.Clear();
         lastResult = "";
+
+        UpdateTrayTooltip("TrayAI");
 
         Log("Fila de capturas e última resposta apagadas.");
     }
@@ -216,7 +333,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (busy)
         {
-            Log("Processamento ignorado: já existe uma solicitação em andamento.");
+            Log(
+                "Processamento ignorado: " +
+                "já existe uma solicitação em andamento."
+            );
+
             return;
         }
 
@@ -238,13 +359,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        // Faz uma cópia da fila para evitar alterações durante o processamento.
+        // Faz uma cópia das imagens que serão processadas.
         List<byte[]> imagesToProcess = new(screenshots);
 
         busy = true;
 
         Log(
-            $"Iniciando processamento de {imagesToProcess.Count} imagem(ns)."
+            $"Iniciando processamento de " +
+            $"{imagesToProcess.Count} imagem(ns)."
         );
 
         try
@@ -263,13 +385,32 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 new
                 {
                     text =
-                        "Analise as imagens de tela enviadas. " +
+                        "Analise cuidadosamente todas as imagens enviadas. " +
+
                         "Se houver questões de múltipla escolha, " +
-                        "responda de forma direta no formato (1/A), (2/C), " +
-                        "uma questão por linha. " +
-                        "Se não forem questões, responda objetivamente " +
-                        "em português do Brasil. " +
-                        "Não invente informações quando algo estiver ilegível."
+                        "responda SOMENTE com o número da questão, " +
+                        "uma barra e a letra da alternativa correta. " +
+
+                        "Exemplos válidos: " +
+                        "1/A, 2/C, 3/D, 10/B. " +
+
+                        "Quando houver várias questões, coloque uma resposta " +
+                        "por linha. " +
+
+                        "Não escreva explicações, introduções, conclusões, " +
+                        "parênteses, marcadores, títulos ou blocos Markdown. " +
+
+                        "Não escreva nada além das respostas no formato " +
+                        "NÚMERO/LETRA. " +
+
+                        "Use somente as letras A, B, C, D ou E, conforme " +
+                        "as alternativas disponíveis. " +
+
+                        "Se não conseguir identificar uma resposta com " +
+                        "segurança, não invente uma alternativa. " +
+
+                        "Se a imagem não contiver questões, responda " +
+                        "objetivamente em português do Brasil."
                 }
             };
 
@@ -296,7 +437,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 },
                 generationConfig = new
                 {
-                    temperature = 0.2,
+                    temperature = 0.1,
                     maxOutputTokens = 2048
                 }
             };
@@ -304,7 +445,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             string payload = JsonSerializer.Serialize(payloadObject);
 
             string endpoint =
-                $"https://generativelanguage.googleapis.com/v1beta/models/" +
+                "https://generativelanguage.googleapis.com/v1beta/models/" +
                 $"{Uri.EscapeDataString(model)}:generateContent";
 
             using HttpRequestMessage request = new(
@@ -322,9 +463,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             Log("Enviando imagens para a API do Gemini.");
 
-            using HttpResponseMessage response = await client.SendAsync(request);
+            using HttpResponseMessage response =
+                await client.SendAsync(request);
 
-            string responseBody = await response.Content.ReadAsStringAsync();
+            string responseBody =
+                await response.Content.ReadAsStringAsync();
 
             Log($"Resposta HTTP recebida: {(int)response.StatusCode}.");
 
@@ -340,11 +483,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 return;
             }
 
-            using JsonDocument document = JsonDocument.Parse(responseBody);
+            using JsonDocument document =
+                JsonDocument.Parse(responseBody);
 
             JsonElement root = document.RootElement;
 
-            if (!root.TryGetProperty("candidates", out JsonElement candidates)
+            if (!root.TryGetProperty(
+                    "candidates",
+                    out JsonElement candidates)
                 || candidates.ValueKind != JsonValueKind.Array
                 || candidates.GetArrayLength() == 0)
             {
@@ -373,7 +519,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             foreach (JsonElement part in responseParts.EnumerateArray())
             {
-                if (part.TryGetProperty("text", out JsonElement textElement))
+                if (part.TryGetProperty(
+                        "text",
+                        out JsonElement textElement))
                 {
                     string text = textElement.GetString() ?? "";
 
@@ -395,10 +543,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 return;
             }
 
-            // Mantém a resposta anterior até existir uma nova resposta válida.
+            // Guarda a resposta original completa para Ctrl+Alt+3.
             lastResult = result;
 
-            // Só remove as capturas que foram efetivamente processadas.
+            // Extrai somente as respostas curtas para o ícone.
+            string tooltipAnswers = FormatTooltipAnswers(result);
+
+            UpdateTrayTooltip(tooltipAnswers);
+
+            // Remove apenas as imagens que foram processadas.
             foreach (byte[] image in imagesToProcess)
             {
                 screenshots.Remove(image);
@@ -407,15 +560,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
             Log(
                 $"Processamento concluído. " +
                 $"Caracteres recebidos: {result.Length}. " +
+                $"Texto do ícone: {tooltipAnswers}. " +
                 $"Capturas restantes na fila: {screenshots.Count}."
             );
 
-            // Tenta copiar o resultado sem mostrar notificações.
+            // Copia a resposta original completa, sem mostrar notificações.
             try
             {
                 Clipboard.SetText(lastResult);
 
-                Log("Resposta copiada para a área de transferência.");
+                Log("Resposta completa copiada para a área de transferência.");
             }
             catch (Exception ex)
             {
@@ -450,7 +604,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     // =========================================================
-    // CTRL + ALT + 3: COPIAR ÚLTIMO RESULTADO
+    // CTRL + ALT + 3: COPIAR ÚLTIMA RESPOSTA
     // =========================================================
 
     private void ReturnResult()
@@ -468,7 +622,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Clipboard.SetText(lastResult);
 
-            Log("Último resultado copiado novamente.");
+            Log("Último resultado completo copiado novamente.");
         }
         catch (Exception ex)
         {
@@ -505,7 +659,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             "gemini.local.json"
         );
 
-        Log($"Verificação: arquivo de configuração existe = {File.Exists(path)}.");
+        Log(
+            $"Verificação: arquivo de configuração existe = " +
+            $"{File.Exists(path)}."
+        );
 
         await Task.CompletedTask;
     }
@@ -546,9 +703,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             string key = keyElement.GetString() ?? "";
 
-            if (key.Contains("COLE_SUA_CHAVE_AQUI", StringComparison.OrdinalIgnoreCase))
+            if (key.Contains(
+                "COLE_SUA_CHAVE_AQUI",
+                StringComparison.OrdinalIgnoreCase))
             {
-                Log("A chave configurada ainda parece ser um texto de exemplo.");
+                Log(
+                    "A chave configurada ainda parece ser " +
+                    "um texto de exemplo."
+                );
 
                 return "";
             }
@@ -585,9 +747,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     string? model = modelElement.GetString();
 
                     if (!string.IsNullOrWhiteSpace(model))
-                    {
                         return model;
-                    }
                 }
             }
         }
@@ -600,7 +760,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     // =========================================================
-    // TRATAMENTO DA RESPOSTA DE ERRO DA API
+    // TRATAMENTO DE ERROS DA API
     // =========================================================
 
     private static string ExtractApiError(string body)
@@ -617,7 +777,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                         "message",
                         out JsonElement message))
                 {
-                    return message.GetString() ?? "Erro sem mensagem.";
+                    return message.GetString()
+                        ?? "Erro sem mensagem.";
                 }
             }
 
@@ -650,9 +811,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         catch
         {
-            // O programa continua silencioso se não conseguir gravar o log.
+            // O programa continua funcionando se não conseguir gravar o log.
         }
     }
+
+    // =========================================================
+    // ABRIR PASTA DE LOGS
+    // =========================================================
 
     private void OpenLogFolder()
     {
@@ -668,9 +833,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            Log($"Não foi possível abrir a pasta do programa: {ex.Message}");
+            Log(
+                $"Não foi possível abrir a pasta do programa: {ex.Message}"
+            );
         }
     }
+
+    // =========================================================
+    // MOSTRAR ATALHOS
+    // =========================================================
 
     private void ShowShortcuts()
     {
@@ -687,7 +858,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     // =========================================================
-    // ÍCONE CINZA
+    // ÍCONE DE RELÓGIO CINZA
     // =========================================================
 
     private static Icon CreateClockIcon()
@@ -732,7 +903,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             for (int i = 0; i <= 4; i++)
             {
-                Native.UnregisterHotKey(hotkeyWindow.Handle, i);
+                Native.UnregisterHotKey(
+                    hotkeyWindow.Handle,
+                    i
+                );
             }
 
             hotkeyWindow.Dispose();
@@ -752,7 +926,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     // =========================================================
-    // JANELA INVISÍVEL PARA RECEBER OS ATALHOS
+    // JANELA INVISÍVEL PARA RECEBER ATALHOS
     // =========================================================
 
     private sealed class HotkeyWindow : NativeWindow, IDisposable
@@ -808,3 +982,4 @@ internal sealed class TrayApplicationContext : ApplicationContext
         );
     }
 }
+```
